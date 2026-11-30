@@ -54,9 +54,29 @@ _ENSURE_UV = (
     "uv_supports_scripts() { "
     "uv sync --help 2>/dev/null | grep -q -- '--script' "
     "&& uv python find --help 2>/dev/null | grep -q -- '--script'; }; "
-    "uv_supports_scripts "
-    "|| { pip install -q -U --user uv 2>/dev/null && hash -r && uv_supports_scripts; } "
-    f"|| {{ {{ {_INSTALL_CURL}; {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts; }}"
+    "uv_supports_scripts || { "
+    # 1) PyPI through the configured index; PEP 668 images need
+    #    --break-system-packages while old pips reject the flag, so try both.
+    "pip install -q -U --user uv 2>/dev/null "
+    "|| pip install -q -U --user --break-system-packages uv 2>/dev/null; "
+    "hash -r; "
+    "uv_supports_scripts || { "
+    # 2) installer through the configured GitHub mirror. The flaky step is
+    #    install.sh downloading the binary, so retry the whole install.
+    f"{_INSTALL_CURL}; "
+    "for _i in 1 2 3; do "
+    f"{{ {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts && break; "
+    "sleep 2; "
+    "done; "
+    # 3) same installer straight from GitHub, retried.
+    "uv_supports_scripts || { "
+    "for _i in 1 2; do "
+    f"( unset UV_INSTALLER_GITHUB_BASE_URL; {_DOWNLOAD_UV} ) "
+    "&& hash -r && uv_supports_scripts && break; "
+    "sleep 2; "
+    "done; "
+    "hash -r && uv_supports_scripts; "
+    "}; }; }"
 )
 
 # The single port a sandbox runtime forwards out for a server hosted in it, e.g. a host
