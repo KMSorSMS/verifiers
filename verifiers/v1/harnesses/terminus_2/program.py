@@ -75,6 +75,7 @@ async def main() -> None:
     logs_dir.mkdir(mode=0o700, exist_ok=True)
     EnvironmentPaths.agent_dir = PurePosixPath(logs_dir)
 
+    summarize_threshold = os.environ.get("VF_SUMMARIZE_THRESHOLD")
     agent = Terminus2(
         logs_dir=logs_dir,
         model_name=model,
@@ -82,7 +83,19 @@ async def main() -> None:
         llm_kwargs={"custom_llm_provider": "openai", "api_key": args.api_key},
         record_terminal_session=False,
         interleaved_thinking=True,
+        **(
+            {"proactive_summarization_threshold": int(summarize_threshold)}
+            if summarize_threshold
+            else {}
+        ),
     )
+    # Harbor's LiteLLM client falls back to a 1,000,000-token context when it does
+    # not know the model, so proactive summarization never fires before the serving
+    # stack rejects the prompt and the rollout loops on summarization. Tell it the
+    # window the server actually enforces.
+    context_limit = os.environ.get("VF_CONTEXT_LIMIT")
+    if context_limit:
+        agent._llm.get_model_context_limit = lambda: int(context_limit)
     if system_prompt:
         call = agent._llm.call
 
