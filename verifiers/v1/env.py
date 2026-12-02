@@ -331,9 +331,10 @@ class Env(ABC, Generic[ConfigT]):
         `on_trace` sees each trace at mint, after it joined `slot.traces`."""
 
         attempts = 0
+        last_attempt_elapsed = 0.0
 
         async def attempt() -> Episode:
-            nonlocal attempts, started
+            nonlocal attempts, started, last_attempt_elapsed
             attempts += 1
             slot.traces = []  # a retry shows the fresh attempt's traces
             live = slot.traces
@@ -349,8 +350,9 @@ class Env(ABC, Generic[ConfigT]):
                     live.remove(trace)
 
             async with semaphore or contextlib.nullcontext():
+                attempt_start = time.perf_counter()
                 if started is None:
-                    started = time.perf_counter()
+                    started = attempt_start
                     data = slot.task.data
                     optional = (
                         ("name", data.name),
@@ -363,18 +365,25 @@ class Env(ABC, Generic[ConfigT]):
                         data.idx,
                         "".join(f" {k}={v}" for k, v in optional if v is not None),
                     )
-                return await self.run_episode(
-                    slot.task,
-                    ctx,
-                    on_trace=minted,
-                    on_discard=discard,
-                    episode_id=slot.id,
-                    attempt=attempts,
-                )
+                try:
+                    return await self.run_episode(
+                        slot.task,
+                        ctx,
+                        on_trace=minted,
+                        on_discard=discard,
+                        episode_id=slot.id,
+                        attempt=attempts,
+                    )
+                finally:
+                    last_attempt_elapsed = time.perf_counter() - attempt_start
 
         started: float | None = None
         with scope(episode=short_id(slot.id)):
-            episode = await run_episode_with_retry(attempt, self.config.retries)
+            episode = await run_episode_with_retry(
+                attempt,
+                self.config.retries,
+                get_elapsed=lambda: last_attempt_elapsed,
+            )
             elapsed = format_time(
                 time.perf_counter() - (started or time.perf_counter())
             )

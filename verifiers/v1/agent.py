@@ -8,6 +8,7 @@ what spans agents, never to one agent); an entered agent (`async with`) owns one
 server; un-entered, each run brings its own."""
 
 import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
@@ -712,6 +713,7 @@ class Agent:
         trace_id = uuid.uuid4().hex
         with scope(trace=short_id(trace_id), agent=self._log_name):
             for attempt in range(retry_state.max_retries + 1):
+                attempt_start = time.perf_counter()
                 trace = await self._run_once(
                     task,
                     runtime,
@@ -723,7 +725,8 @@ class Agent:
                     trace_id=trace_id,
                     attempt=attempt + 1,
                 )
-                if attempt == retry_state.max_retries or trace.ok:
+                attempt_elapsed = time.perf_counter() - attempt_start
+                if attempt == retry_state.max_retries or trace.ok or trace.is_timeout:
                     break
                 if runtime is not None:
                     logger.warning(
@@ -731,7 +734,7 @@ class Agent:
                         "longer the task's start state"
                     )
                     break
-                cause = retry_state.next_error(trace.errors)
+                cause = retry_state.next_error(trace.errors, elapsed_s=attempt_elapsed)
                 if cause is None:
                     break
                 history.extend(trace.errors)

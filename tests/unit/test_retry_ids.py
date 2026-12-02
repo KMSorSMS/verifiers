@@ -1,6 +1,8 @@
 """Retries keep the id of the unit they repeat: an agent run's traces share one id
 across attempts, and so do an episode's attempts."""
 
+import asyncio
+
 import pytest
 
 import verifiers.v1 as vf
@@ -88,3 +90,95 @@ async def test_episode_retries_keep_the_episode_id():
     assert calls == [(slot.id, 1), (slot.id, 2), (slot.id, 3)]
     assert (episode.id, episode.attempt) == (slot.id, 3)
     assert [e.type for e in episode.errors] == ["SandboxError", "SandboxError"]
+
+
+@pytest.mark.asyncio
+async def test_episode_retry_skips_slow_attempt_but_ignores_queue_time():
+    calls = 0
+    semaphore = asyncio.Semaphore(1)
+    retry_cfg = vf.RetryConfig(max_retries=2, max_elapsed_s=0.08)
+
+    class FastFailingEnv:
+        config = vf.EnvConfig(retries=retry_cfg)
+
+        async def run_episode(self, task, ctx, *, episode_id, attempt, **_):
+            nonlocal calls
+            calls += 1
+            episode = vf.Episode(
+                id=episode_id,
+                attempt=attempt,
+                task=make_trace().task,
+                traces=[make_trace()],
+            )
+            if attempt == 1:
+                episode.errors.append(FAILURE)
+            else:
+                episode.ok = True
+            return episode
+
+    # Hold the semaphore longer than max_elapsed_s before releasing it: queueing
+    # must not count against the attempt's own execution time.
+    async def holder():
+        async with semaphore:
+            await asyncio.sleep(0.12)
+
+    slot = RunSlot(vf.Task(vf.TaskData(idx=0, prompt=None)))
+    holder_task = asyncio.create_task(holder())
+    await asyncio.sleep(0.01)
+    episode = await Env.run_slot(FastFailingEnv(), slot, ctx=None, semaphore=semaphore)
+    await holder_task
+    assert episode.ok is True
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_episode_retry_stops_when_attempt_exceeds_max_elapsed_s():
+    calls = 0
+    retry_cfg = vf.RetryConfig(max_retries=2, max_elapsed_s=0.05)
+
+    class SlowFailingEnv:
+        config = vf.EnvConfig(retries=retry_cfg)
+
+        async def run_episode(self, task, ctx, *, episode_id, attempt, **_):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.08)
+            episode = vf.Episode(
+                id=episode_id,
+                attempt=attempt,
+                task=make_trace().task,
+                traces=[make_trace()],
+            )
+            episode.errors.append(FAILURE)
+            return episode
+
+    slot = RunSlot(vf.Task(vf.TaskData(idx=0, prompt=None)))
+    episode = await Env.run_slot(SlowFailingEnv(), slot, ctx=None)
+    assert episode.ok is False
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_episode_retry_skips_timeout():
+    calls = 0
+
+    class TimedOutEnv:
+        config = vf.EnvConfig(retries=RETRIES)
+
+        async def run_episode(self, task, ctx, *, episode_id, attempt, **_):
+            nonlocal calls
+            calls += 1
+            episode = vf.Episode(
+                id=episode_id,
+                attempt=attempt,
+                task=make_trace().task,
+                traces=[make_trace()],
+                is_timeout=True,
+            )
+            episode.errors.append(FAILURE)
+            return episode
+
+    slot = RunSlot(vf.Task(vf.TaskData(idx=0, prompt=None)))
+    episode = await Env.run_slot(TimedOutEnv(), slot, ctx=None)
+    assert episode.ok is False
+    assert calls == 1

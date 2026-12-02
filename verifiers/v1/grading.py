@@ -1,6 +1,7 @@
 """Task scoring in a fresh runtime, independent of environment control flow."""
 
 import asyncio
+import time
 import copy
 import logging
 from contextlib import AsyncExitStack, contextmanager
@@ -137,6 +138,7 @@ async def grade_task(
         if attempt:
             async with asyncio.timeout_at(deadline):
                 await asyncio.sleep(backoff(attempt - 1))
+        attempt_start = time.perf_counter()
         try:
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("scoring budget exhausted")
@@ -200,7 +202,13 @@ async def grade_task(
                 message=str(error),
                 status_code=getattr(error, "status_code", None),
             )
-            if attempt == retry.max_retries or retry.next_error([recorded]) is None:
+            if (
+                attempt == retry.max_retries
+                or retry.next_error(
+                    [recorded], elapsed_s=time.perf_counter() - attempt_start
+                )
+                is None
+            ):
                 raise
             logger.warning(
                 "Retrying grading (attempt %d/%d) - %s: %s",

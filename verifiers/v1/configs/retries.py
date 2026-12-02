@@ -46,3 +46,5 @@ class RetryConfig(BaseConfig):
     """Default budget for errors that match no rule. Matching rules override it."""
     rules: list[RetryRule] = Field(default_factory=list)
     """Ordered overrides; a matching rule may enable retries or deny them with zero."""
+    max_elapsed_s: float | None = Field(default=None, gt=0)
+    """Skip retrying an attempt whose own execution lasted at least this many seconds."""

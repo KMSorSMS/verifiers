@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING
 
@@ -82,18 +83,28 @@ class RetryState:
         self.rules = [*config.rules, RetryRule(max_retries=config.max_retries)]
         # Each retry consumes one finite budget, so their sum bounds the run.
         self.max_retries = sum(rule.max_retries for rule in self.rules)
+        self.max_elapsed_s = config.max_elapsed_s
         self.used = [0] * len(self.rules)
         self.patterns = [
             re.compile(rule.message) if rule.message is not None else None
             for rule in self.rules
         ]
 
-    def next_error(self, errors: Iterable[Error]) -> Error | None:
+    def next_error(
+        self, errors: Iterable[Error], *, elapsed_s: float | None = None
+    ) -> Error | None:
         """Consume one retry for the first eligible error in capture order.
 
         A denied/exhausted first match shadows later rules for that error only.
+        Attempts whose execution lasted at least ``max_elapsed_s`` are not retried.
         Return the triggering error so logs identify the actual retry cause.
         """
+        if (
+            self.max_elapsed_s is not None
+            and elapsed_s is not None
+            and elapsed_s >= self.max_elapsed_s
+        ):
+            return None
         for error in errors:
             for index, rule in enumerate(self.rules):
                 if rule.type is not None and error.type != rule.type:
@@ -121,6 +132,8 @@ class RetryState:
 async def run_episode_with_retry(
     run: Callable[[], Awaitable[Episode]],
     retry: RetryConfig,
+    *,
+    get_elapsed: Callable[[], float] | None = None,
 ) -> Episode:
     """Run one episode (each attempt builds a fresh one under the same id),
     retrying while it ends with a retryable error. When the final attempt fails
@@ -129,14 +142,35 @@ async def run_episode_with_retry(
     history: list = []
     state = RetryState(retry)
     for attempt in range(state.max_retries + 1):
+        attempt_start = time.perf_counter()
         final = await run()
-        if attempt == state.max_retries or final.ok:
+        attempt_elapsed = (
+            get_elapsed()
+            if get_elapsed is not None
+            else time.perf_counter() - attempt_start
+        )
+        if (
+            attempt == state.max_retries
+            or final.ok
+            or final.is_timeout
+            or any(trace.is_timeout for trace in final.traces)
+        ):
             break
         # Successful traces may contain recovered failures from agent retries.
         errors = list(final.errors)
         errors.extend(e for trace in final.traces if not trace.ok for e in trace.errors)
-        cause = state.next_error(errors)
+        cause = state.next_error(errors, elapsed_s=attempt_elapsed)
         if cause is None:
+            if (
+                errors
+                and state.max_elapsed_s is not None
+                and attempt_elapsed >= state.max_elapsed_s
+            ):
+                logger.warning(
+                    "Not retrying episode: attempt ran %s (>= max_elapsed_s=%s)",
+                    format_time(attempt_elapsed),
+                    format_time(state.max_elapsed_s),
+                )
             break
         history.extend(final.errors)
         for trace in final.traces:
