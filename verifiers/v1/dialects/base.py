@@ -319,15 +319,37 @@ class Dialect(ABC, Generic[RespT]):
         client ends on an earlier event (e.g. Responses' `response.completed`) overrides this."""
         return is_sse_done_event(chunk)
 
+    @staticmethod
+    def _is_context_length_error(message: str) -> bool:
+        low = message.lower()
+        return any(
+            phrase in low
+            for phrase in (
+                "context_length_exceeded",
+                "context length exceeded",
+                "maximum context length",
+                "prompt is too long",
+                "input is too long",
+                "exceeds the model's context",
+                "leave no generation budget",
+            )
+        )
+
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
-        """An error payload in this format's error shape (OpenAI by default). Its `code` is
-        the HTTP status, as OpenAI-compatible servers report it, so a client reading the
-        payload off a committed stream can classify it as it would the status."""
+        """An error payload in this format's error shape (OpenAI by default). Context-window
+        400 errors carry OpenAI's canonical `context_length_exceeded` code so harness SDKs
+        (e.g. LiteLLM/Terminus-2) classify them immediately instead of retrying; other errors
+        keep the HTTP status code so stream clients classify them as they would the status."""
+        code: str | int = (
+            "context_length_exceeded"
+            if status_code == 400 and self._is_context_length_error(message)
+            else status_code
+        )
         return {
             "error": {
                 "message": message,
                 "type": _error_type(status_code),
-                "code": status_code,
+                "code": code,
             }
         }
 
@@ -343,8 +365,20 @@ class Dialect(ABC, Generic[RespT]):
         OpenAI SDKs raise on any event carrying `error`; once HTTP 200 is committed,
         clients classify retries from its `type` and `code`."""
         if status_code is not None:
-            classified = {"type": _error_type(status_code), "code": status_code}
-            error = {**error, "error": {**error.get("error", {}), **classified}}
+            inner = error.get("error", {}) if isinstance(error.get("error"), dict) else {}
+            existing_code = inner.get("code")
+            existing_msg = str(inner.get("message", ""))
+            code: str | int = (
+                "context_length_exceeded"
+                if status_code == 400
+                and (
+                    existing_code == "context_length_exceeded"
+                    or self._is_context_length_error(existing_msg)
+                )
+                else status_code
+            )
+            classified = {"type": _error_type(status_code), "code": code}
+            error = {**error, "error": {**inner, **classified}}
         return b"data: " + json.dumps(error).encode() + b"\n\n"
 
     @abstractmethod

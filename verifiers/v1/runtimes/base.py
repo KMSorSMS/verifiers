@@ -44,19 +44,42 @@ _INSTALL_CURL = (  # only when the image has no downloader; needs a known packag
     "|| apk add --no-cache curl ca-certificates"
 )
 _DOWNLOAD_UV = (
-    "{ command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh "
+    '_uv_url="${UV_INSTALLER_GITHUB_BASE_URL:+${UV_INSTALLER_GITHUB_BASE_URL%/}/astral-sh/uv/releases/latest/download/uv-installer.sh}"; '
+    '_uv_url="${_uv_url:-https://astral.sh/uv/install.sh}"; '
+    '{ command -v curl >/dev/null 2>&1 && curl -LsSf --connect-timeout 20 --speed-time 30 --speed-limit 10240 "$_uv_url" '
     '| UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh; } '
-    "|| { command -v wget >/dev/null 2>&1 && wget -qO- https://astral.sh/uv/install.sh "
+    '|| { command -v wget >/dev/null 2>&1 && wget -qO- --timeout=20 --tries=2 "$_uv_url" '
     '| UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh; }'
 )
 _ENSURE_UV = (
-    'export PATH="$HOME/.local/bin:$PATH" UV_INSTALL_DIR="$HOME/.local/bin"; '
+    'export PATH="$HOME/.local/bin:$PATH" UV_INSTALL_DIR="$HOME/.local/bin" UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-60}"; '
+    '[ -z "${CURL_HOME:-}" ] && [ -f /etc/seta-build-curl/.curlrc ] && export CURL_HOME=/etc/seta-build-curl; '
     "uv_supports_scripts() { "
     "uv sync --help 2>/dev/null | grep -q -- '--script' "
     "&& uv python find --help 2>/dev/null | grep -q -- '--script'; }; "
-    "uv_supports_scripts "
-    "|| { pip install -q -U --user uv 2>/dev/null && hash -r && uv_supports_scripts; } "
-    f"|| {{ {{ {_INSTALL_CURL}; {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts; }}"
+    "uv_supports_scripts || { "
+    # 1) PyPI through the configured index; PEP 668 images need
+    #    --break-system-packages while old pips reject the flag, so try both.
+    "pip install -q -U --user uv 2>/dev/null "
+    "|| pip install -q -U --user --break-system-packages uv 2>/dev/null; "
+    "hash -r; "
+    "uv_supports_scripts || { "
+    # 2) installer through the configured GitHub mirror. The flaky step is
+    #    install.sh downloading the binary, so retry the whole install.
+    f"{_INSTALL_CURL}; "
+    "for _i in 1 2 3; do "
+    f"{{ {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts && break; "
+    "sleep 2; "
+    "done; "
+    # 3) same installer straight from GitHub, retried.
+    "uv_supports_scripts || { "
+    "for _i in 1 2; do "
+    f"( unset UV_INSTALLER_GITHUB_BASE_URL; {_DOWNLOAD_UV} ) "
+    "&& hash -r && uv_supports_scripts && break; "
+    "sleep 2; "
+    "done; "
+    "hash -r && uv_supports_scripts; "
+    "}; }; }"
 )
 
 # The single port a sandbox runtime forwards out for a server hosted in it, e.g. a host

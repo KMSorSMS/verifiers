@@ -177,3 +177,21 @@ def test_chat_stream_failure_fails_the_turn(failure):
     with pytest.raises(ProviderError, match="provider disconnected") as raised:
         parser.feed(sse(failure))
     assert raised.value.status_code == 502
+
+
+def test_context_length_400_maps_to_context_length_exceeded_code():
+    """HTTP 400 prompt-too-long / context-window errors map to OpenAI's canonical
+    `context_length_exceeded` code in both JSON and SSE error frames."""
+    dialect = ChatDialect()
+    body = dialect.error_body(
+        "BadRequestError: prompt is too long: 41030 prompt tokens leave no generation budget",
+        status_code=400,
+    )
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["code"] == "context_length_exceeded"
+
+    streamed = dialect.stream_error(body, status_code=400)
+    assert b'"code": "context_length_exceeded"' in streamed
+
+    other_400 = dialect.error_body("malformed json", status_code=400)
+    assert other_400["error"]["code"] == 400

@@ -189,11 +189,15 @@ class Runtime:
                 if path not in self.backend.cache.uv_interpreters:
                     tmp = f"{path}.{uuid.uuid4().hex}.tmp"
                     await self.write(tmp, data)
+                    qpath = shlex.quote(path)
                     command = (
-                        f"mv -f {shlex.quote(tmp)} {shlex.quote(path)} "
+                        f"mv -f {shlex.quote(tmp)} {qpath} "
                         f"&& {{ {_ENSURE_UV}; }} "
-                        f"&& uv sync --script {shlex.quote(path)} -q --no-config "
-                        f"&& uv python find --script {shlex.quote(path)} --no-config"
+                        f"&& {{ for _u in 1 2 3; do "
+                        f"uv sync --script {qpath} -q --no-config && break; "
+                        f'_rc=$?; [ "$_u" -lt 3 ] && sleep 2 || exit $_rc; '
+                        f"done; }} "
+                        f"&& uv python find --script {qpath} --no-config"
                     )
                     # Bootstrap dependencies before task networking is restricted;
                     # keep task offline settings on the returned program's processes.
