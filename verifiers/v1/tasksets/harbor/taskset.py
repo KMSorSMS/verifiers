@@ -19,6 +19,7 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -28,8 +29,17 @@ import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import ScoringConfig
@@ -51,14 +61,21 @@ from verifiers.v1.utils.artifacts import (
 from verifiers.v1.utils.decorators import reward
 from verifiers.v1.utils.env import resolve_env
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.text import strip_ansi
 
 logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
+CTRF_JSON = "/logs/verifier/ctrf.json"
 MAX_REWARD_BYTES = 1024 * 1024
+MAX_CTRF_BYTES = 4 * 1024 * 1024
 MAX_VERIFIER_OUTPUT_CHARS = 16 * 1024
+_PYTEST_RESULT_RE = re.compile(
+    r"^(PASSED|FAILED|ERROR)\s+(\S+\.py(?:::.+?)?)(?:\s+-\s+.*)?$",
+    re.MULTILINE,
+)
 REWARD_JSON_ADAPTER = TypeAdapter(
     dict[str, float],
     config=ConfigDict(strict=True, allow_inf_nan=False),
@@ -69,11 +86,65 @@ REWARD_SCALAR_ADAPTER = TypeAdapter(
 )
 
 
+class _CTRFTest(BaseModel):
+    model_config = ConfigDict(strict=True)
+    name: str = Field(min_length=1)
+    status: str
+
+
+class _CTRFResults(BaseModel):
+    tests: list[_CTRFTest] = Field(min_length=1)
+
+
+class _CTRFReport(BaseModel):
+    results: _CTRFResults
+
+
+CTRF_REPORT_ADAPTER = TypeAdapter(_CTRFReport)
+
+
+def parse_ctrf_results(raw: bytes) -> dict[str, int] | None:
+    """Parse per-test pass/fail outcomes from a CTRF JSON report.
+
+    Returns ``None`` on malformed JSON, unexpected structure, or an empty test list so
+    callers can fall back to pytest stdout or Harbor reward files.
+    """
+    try:
+        report = CTRF_REPORT_ADAPTER.validate_json(raw)
+    except ValidationError:
+        return None
+    return {
+        test.name: 1 if test.status == "passed" else 0
+        for test in report.results.tests
+    }
+
+
+def parse_pytest_stdout_results(stdout: str) -> dict[str, int] | None:
+    """Parse per-test outcomes from pytest `-rA` short test summary output."""
+    parsed: dict[str, int] = {}
+    for status, raw_name in _PYTEST_RESULT_RE.findall(strip_ansi(stdout)):
+        name = raw_name.strip()
+        if name:
+            parsed[name] = 1 if status == "PASSED" else 0
+    return parsed or None
+
+
 class HarborTaskConfig(TaskConfig):
     reward_key: str = Field("reward", min_length=1)
     """Named verifier value used as the training reward; other values remain metrics."""
+    reward_mode: Literal["binary", "pass_ratio"] = "binary"
+    """Score directly from reward.json/reward.txt (`binary`) or by fraction of passing
+    tests from CTRF/pytest output (`pass_ratio`, falling back to reward files)."""
+    full_pass_bonus: FiniteFloat = Field(0.0, ge=0.0)
+    """Additive bonus applied when every test passes under `reward_mode="pass_ratio"`."""
     mcp_servers: list[dict] = Field(default_factory=list)
     """Task-declared connections, bound from HarborData during construction."""
+
+    @model_validator(mode="after")
+    def _validate_reward_mode(self) -> Self:
+        if self.reward_mode == "binary" and self.full_pass_bonus > 0.0:
+            raise ValueError("full_pass_bonus requires reward_mode='pass_ratio'")
+        return self
 
 
 class HarborConfig(TasksetConfig):
@@ -431,7 +502,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             (
                 runtime,
                 (
-                    "rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
+                    f"rm -f {REWARD_JSON} /logs/verifier/reward.txt {CTRF_JSON} && "
                     f"{stage}"
                 ),
             ),
@@ -469,8 +540,51 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # By absolute path, in the runtime's configured workdir: Harbor execs the
         # script the same way, and scripts do grade the agent's work at `$PWD`.
         # The reward file is authoritative even when the script exits nonzero.
+        # Expose pre-installed `$HOME/.local/bin` (from Dockerfile or harness setup)
+        # on PATH and ensure `$HOME/.local/bin/env` exists so Harbor test scripts
+        # checking `if ! command -v uv` reuse the existing binary instead of
+        # re-running `apt-get update && curl astral.sh/uv` on every rollout.
+        # Also arm `/etc/seta-build-curl/.curlrc` and `UV_HTTP_TIMEOUT` when unset
+        # to eliminate multi-minute silent network stalls during grading.
+        verifier_cmd = [
+            "bash",
+            "-c",
+            (
+                'for _d in "/root/.local/bin" "${HOME:-/root}/.local/bin"; do '
+                'if [ -d "$_d" ]; then '
+                'case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac; '
+                'fi; '
+                'done; '
+                'export PATH; '
+                'if [ -d "${HOME:-/root}/.local/bin" ] && [ ! -f "${HOME:-/root}/.local/bin/env" ]; then '
+                'printf \'export PATH="%s:$PATH"\\n\' "${HOME:-/root}/.local/bin" '
+                '> "${HOME:-/root}/.local/bin/env" 2>/dev/null || true; '
+                'fi; '
+                'if [ -z "${CURL_HOME:-}" ] && [ -f /etc/seta-build-curl/.curlrc ]; then '
+                'export CURL_HOME=/etc/seta-build-curl; '
+                'fi; '
+                'export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-30}"; '
+                # Capture stdout/stderr via regular files rather than inheriting outer
+                # stdio pipes: Harbor scripts often launch background daemons
+                # (http.server, Xvfb, mysqld_safe) without closing stdio, which
+                # otherwise holds the pipes open until scoring_timeout.
+                '_vdir=""; '
+                'for _cand in "${TMPDIR:-}" /tmp /logs/verifier; do '
+                'if [ -n "$_cand" ] && [ -d "$_cand" ] && [ -w "$_cand" ]; then _vdir="$_cand"; break; fi; '
+                'done; '
+                'if [ -z "$_vdir" ]; then exec bash /tests/test.sh </dev/null; fi; '
+                '_out=$(mktemp "$_vdir/.vf-stdout.XXXXXX" 2>/dev/null) || { _out="$_vdir/.vf-stdout.$$"; rm -f "$_out"; }; '
+                '_err=$(mktemp "$_vdir/.vf-stderr.XXXXXX" 2>/dev/null) || { _err="$_vdir/.vf-stderr.$$"; rm -f "$_err"; }; '
+                "trap 'rm -f \"$_out\" \"$_err\"' EXIT; "
+                "trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP; "
+                'bash /tests/test.sh </dev/null >"$_out" 2>"$_err"; _rc=$?; '
+                '[ -f "$_out" ] && cat "$_out"; '
+                '[ -f "$_err" ] && cat "$_err" >&2; '
+                'exit "$_rc"'
+            ),
+        ]
         result = await runtime.run(
-            ["bash", "/tests/test.sh"], resolve_env(self.scoring.env or {})
+            verifier_cmd, resolve_env(self.scoring.env or {})
         )
         trace.info.setdefault("scoring_diagnostics", {})["harbor"] = {
             "exit_code": result.exit_code,
@@ -479,6 +593,41 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             "stdout_truncated": len(result.stdout) > MAX_VERIFIER_OUTPUT_CHARS,
             "stderr_truncated": len(result.stderr) > MAX_VERIFIER_OUTPUT_CHARS,
         }
+        key = self.config.reward_key
+        if self.config.reward_mode == "pass_ratio":
+            results = await self.read_ctrf_results(runtime)
+            if results is None:
+                results = parse_pytest_stdout_results(result.stdout)
+            if results:
+                total = len(results)
+                passed = sum(results.values())
+                score = passed / total
+                metrics: dict[str, float] = {
+                    "tests_passed": float(passed),
+                    "tests_total": float(total),
+                }
+            else:
+                scores = await self._read_reward_scores(runtime, result)
+                score = scores[key]
+                metrics = {
+                    name: value for name, value in scores.items() if name != key
+                }
+            all_passed = score >= 1.0
+            metrics["binary_reward"] = 1.0 if all_passed else 0.0
+            metrics.setdefault("pass_ratio", score)
+            trace.record_metrics(metrics)
+            final_reward = score + (self.config.full_pass_bonus if all_passed else 0.0)
+            return {key: final_reward}
+
+        scores = await self._read_reward_scores(runtime, result)
+        trace.record_metrics(
+            {name: value for name, value in scores.items() if name != key}
+        )
+        return {key: scores[key]}
+
+    async def _read_reward_scores(
+        self, runtime: Runtime, result
+    ) -> dict[str, float]:
         scores = await self.read_reward_json(runtime)
         if scores is None:
             try:
@@ -505,10 +654,29 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 f"available keys: {sorted(scores)}. "
                 "Set task.reward_key to select a named verifier reward."
             )
-        trace.record_metrics(
-            {name: value for name, value in scores.items() if name != key}
+        return scores
+
+    async def read_ctrf_results(self, runtime: Runtime) -> dict[str, int] | None:
+        """Read per-test outcomes from `/logs/verifier/ctrf.json` if present and valid."""
+        exists = await runtime.run(
+            ["sh", "-c", 'test -f "$1"', "vf-ctrf", CTRF_JSON], {}
         )
-        return {key: scores[key]}
+        if exists.exit_code == 1:
+            return None
+        if exists.exit_code:
+            raise TaskError(f"Cannot inspect Harbor CTRF file {CTRF_JSON}")
+        try:
+            raw = await runtime.read(CTRF_JSON, max_bytes=MAX_CTRF_BYTES)
+        except SandboxError as exc:
+            if "byte limit" in str(exc):
+                logger.debug(
+                    "Ignoring oversized CTRF report %s (> %d bytes)",
+                    CTRF_JSON,
+                    MAX_CTRF_BYTES,
+                )
+                return None
+            raise
+        return parse_ctrf_results(raw)
 
     async def read_reward_json(self, runtime: Runtime) -> dict[str, float] | None:
         """JSON takes precedence whenever present; invalid or unreadable JSON fails.
