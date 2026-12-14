@@ -12,16 +12,26 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
     from verifiers.v1.session import RolloutSession
 
 
-# (base_url, model_secret, state_secret): model inference and task state deliberately use
-# separate capabilities. `base_url` is universally reachable — the interception is exposed
-# whenever any consumer is remote.
-Slot = tuple[str, str, str]
+@dataclass(frozen=True)
+class Slot:
+    """One rollout's leased interception URLs and separate bearer capabilities.
+
+    Model inference and task state deliberately use separate capabilities. `base_url` is
+    universally reachable (tunneled whenever any consumer is remote); `local_base_url`
+    reaches the same server over host loopback for in-process harnesses.
+    """
+
+    base_url: str
+    model_secret: str
+    state_secret: str
+    local_base_url: str = ""
 
 
 class Interception(ABC):

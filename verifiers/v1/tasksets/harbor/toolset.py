@@ -31,6 +31,13 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
 
     @asynccontextmanager
     async def serve(self, runtime: Runtime, **kwargs) -> AsyncIterator[str]:
+        if kwargs.get("in_process") and runtime.backend.SUPPORTS_TASK_IMAGES:
+            from verifiers.v1.errors import ToolsetError
+
+            raise ToolsetError(
+                "Harbor task-local MCP servers cannot be reached from an "
+                "in-process harness on a containerized or remote runtime"
+            )
         # Harbor commands and task-local URLs belong to the task environment.
         port = await serve_in_runtime(self, runtime, exposed=False)
         host = "localhost" if runtime.network_restricted else "127.0.0.1"

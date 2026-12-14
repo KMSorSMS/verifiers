@@ -438,9 +438,10 @@ class Env(ABC, Generic[ConfigT]):
                         self._interception = None
 
     def _runs_local(self) -> bool:
-        """Whether every role's runtime policy is local (any remote role means tunnels)."""
+        """Whether every role's harness runs on the host (local runtime or in-process)."""
         return all(
-            runtime_is_local(spec.runtime) for spec in self._agent_specs.values()
+            runtime_is_local(spec.runtime) or self._harnesses[name].IN_PROCESS
+            for name, spec in self._agent_specs.items()
         )
 
     def _requires_tunnel(self, shared: dict[str, SharedToolServer]) -> bool:

@@ -15,6 +15,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import resolve_scoring
 from verifiers.v1.errors import (
     HarnessError,
+    InterceptionError,
     RolloutError,
     SandboxError,
     TaskError,
@@ -383,21 +384,27 @@ class Rollout:
                 # The harness reaches the model at `{base_url}/v1`; tool servers reach this
                 # rollout's `/state` + `/task` at `base_url` — it's universally reachable
                 # (the interception is exposed whenever any consumer is remote).
-                (
-                    base_url,
-                    model_secret,
-                    state_secret,
-                ) = await self._stack.enter_async_context(
+                slot = await self._stack.enter_async_context(
                     serve_interception(
                         self._interception,
                         runtime,
                         self._session,
                         toolsets,
                         self._shared_tools,
+                        harness_is_local=runtime.is_local or self.harness.IN_PROCESS,
                     )
                 )
-                self._endpoint = runtime.host_url(f"{base_url.rstrip('/')}/v1")
-                self._secret = model_secret
+                base_url = slot.base_url
+                state_secret = slot.state_secret
+                if self.harness.IN_PROCESS:
+                    if not slot.local_base_url:
+                        raise InterceptionError(
+                            "in-process harness requires a local_base_url from interception"
+                        )
+                    self._endpoint = f"{slot.local_base_url.rstrip('/')}/v1"
+                else:
+                    self._endpoint = runtime.host_url(f"{base_url.rstrip('/')}/v1")
+                self._secret = slot.model_secret
                 services = (
                     {
                         name: self.deployment.target(name)
@@ -423,6 +430,7 @@ class Rollout:
                             name: self.deployment.target(name)
                             for name in self.deployment.tool_vms
                         },
+                        in_process=self.harness.IN_PROCESS,
                     )
                 )
                 logger.debug(
@@ -434,12 +442,13 @@ class Rollout:
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
                 internal = {*services, *self.deployment.hosts.values()}
+                routes = (
+                    []
+                    if self.harness.IN_PROCESS
+                    else [self._endpoint, *self._urls.values()]
+                )
                 await self.deployment.prepare_execution(
-                    [
-                        url
-                        for url in [self._endpoint, *self._urls.values()]
-                        if urlsplit(url).hostname not in internal
-                    ],
+                    [url for url in routes if urlsplit(url).hostname not in internal],
                     state_route=f"{base_url.rstrip('/')}/state",
                 )
                 async with (
@@ -531,8 +540,12 @@ class Rollout:
                     if not self._session.stopped:
                         session_kwargs = (
                             {
-                                "tool_interception_url": runtime.host_url(
-                                    f"{base_url.rstrip('/')}/tool"
+                                "tool_interception_url": (
+                                    f"{slot.local_base_url.rstrip('/')}/tool"
+                                    if self.harness.IN_PROCESS
+                                    else runtime.host_url(
+                                        f"{base_url.rstrip('/')}/tool"
+                                    )
                                 )
                             }
                             if self.harness.SUPPORTS_TOOL_INTERCEPTION

@@ -73,6 +73,8 @@ async def serve_interception(
     session: RolloutSession,
     servers: list,
     shared_tools: "dict[str, SharedToolServer]",
+    *,
+    harness_is_local: bool | None = None,
 ) -> AsyncIterator[Slot]:
     """A slot on the shared interception when one was injected (its owner keeps the
     lifecycle), else on a per-rollout `InterceptionServer` owned — brought up and torn
@@ -82,7 +84,7 @@ async def serve_interception(
             yield slot
         return
     tunneled = requires_tunnel(
-        runtime.is_local,
+        runtime.is_local if harness_is_local is None else harness_is_local,
         [server.config for server in servers],
         shared_tools.values(),
     )

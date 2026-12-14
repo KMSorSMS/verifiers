@@ -621,7 +621,9 @@ class Agent:
             # Sized to the runtime policy (remote needs the tunnel); runs the
             # server can't serve fall back per run.
             self._server = InterceptionServer(
-                requires_tunnel=not runtime_is_local(self.runtime_config)
+                requires_tunnel=not (
+                    runtime_is_local(self.runtime_config) or self.harness.IN_PROCESS
+                )
             )
             try:
                 await self._server.__aenter__()
@@ -655,7 +657,9 @@ class Agent:
             # server was created; let the rollout size a scoped server instead.
             return None
         if self._server.tunnel is not None or (
-            run_is_local and not shared_tools and not task.toolsets(task.config)
+            (run_is_local or self.harness.IN_PROCESS)
+            and not shared_tools
+            and not task.toolsets(task.config)
         ):
             return self._server
         return None

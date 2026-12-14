@@ -382,6 +382,22 @@ class InterceptionServer(Interception):
         """Rollouts currently registered — what the pools balance on."""
         return len(self.sessions)
 
+    @property
+    def local_base_url(self) -> str:
+        """Loopback URL reaching this server from the host process, even when tunneled."""
+        if not self.port:
+            return ""
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "") else self.host
+        return f"http://{host}:{self.port}"
+
+    def _slot(self, model_secret: str, state_secret: str) -> Slot:
+        return Slot(
+            base_url=self.base_url,
+            model_secret=model_secret,
+            state_secret=state_secret,
+            local_base_url=self.local_base_url,
+        )
+
     def _handle_tunnel_gone(self) -> None:
         """Fail this server's rollouts and take no more: their URL will never work again."""
         self.healthy = False
@@ -434,7 +450,7 @@ class InterceptionServer(Interception):
     async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
         model_secret, state_secret = self.register(session)
         try:
-            yield self.base_url, model_secret, state_secret
+            yield self._slot(model_secret, state_secret)
         finally:
             self.unregister(model_secret, state_secret)
 

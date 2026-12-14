@@ -67,6 +67,10 @@ class Harness(ABC, Generic[ConfigT]):
     that installs and drives a third-party program — on the host (subprocess) it
     leaks host state (auth, config, processes) both ways. Only the minimal
     in-house loops (`bash`, `null`) override to False."""
+    IN_PROCESS: ClassVar[bool] = False
+    """Whether `launch()` runs its agent loop in the host process instead of launching a
+    program inside the runtime. An in-process harness reaches the interception server over
+    host loopback without needing a tunnel for model calls."""
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config

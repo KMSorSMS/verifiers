@@ -840,13 +840,14 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     @computed_field
     @property
     def is_truncated(self) -> bool:
-        """True for framework limits, failed compaction, or a length-finished response."""
+        """True for framework limits, context overflow, failed compaction, or a length-finished response."""
         if self.stop_condition in (
             "max_turns",
             "max_input_tokens",
             "max_output_tokens",
             "max_total_tokens",
             "max_turn_tokens",
+            "prompt_too_long",
             "compaction_failed",
         ):
             return True

@@ -71,7 +71,11 @@ class Toolset(ServerBase[ConfigT, StateT]):
         from verifiers.v1.mcp.launch import serve
 
         if self.config.url:
-            yield runtime.host_url(self.config.url)
+            yield (
+                self.config.url
+                if kwargs.get("in_process")
+                else runtime.host_url(self.config.url)
+            )
         else:
             async with serve(self, runtime, **kwargs) as url:
                 yield url

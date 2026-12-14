@@ -148,6 +148,6 @@ class ElasticInterceptionPool(Interception):
             server = await self._server()
             model_secret, state_secret = server.register(session)
         try:
-            yield server.base_url, model_secret, state_secret
+            yield server._slot(model_secret, state_secret)
         finally:
             server.unregister(model_secret, state_secret)

@@ -464,6 +464,7 @@ async def _serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
+    in_process: bool = False,
 ):
     cfg = server.config
     service = getattr(cfg, "service", None)
@@ -520,13 +521,22 @@ async def _serve(
             state_secret=state_secret,
         )
         if host is not None:
+            if in_process:
+                raise ToolsetError(
+                    f"server {server.server_name!r} runs on a private LAN host ({host!r}) "
+                    "that an in-process harness cannot reach from the host process"
+                )
             yield _ServedServer(f"http://{host}:{port}/mcp", runtime)
             return
 
         consumer_is_local = (
-            harness_runtime.is_local
-            if harness_runtime is not None
-            else harness_is_local
+            True
+            if in_process
+            else (
+                harness_runtime.is_local
+                if harness_runtime is not None
+                else harness_is_local
+            )
         )
         if proxy_mcp is not None and runtime.is_local and not consumer_is_local:
             backend_url = await runtime.expose(port)
@@ -539,7 +549,7 @@ async def _serve(
         base = await stack.enter_async_context(
             reachable_url(runtime, port, consumer_is_local=consumer_is_local)
         )
-        if harness_runtime is not None:
+        if harness_runtime is not None and not in_process:
             base = harness_runtime.host_url(base)
         yield _ServedServer(f"{base.rstrip('/')}/mcp", runtime)
 
@@ -556,6 +566,7 @@ async def serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
+    in_process: bool = False,
 ):
     """Serve one MCP server and yield the URL visible to its consumer."""
     async with _serve(
@@ -568,6 +579,7 @@ async def serve(
         services=services,
         hosts=hosts,
         placements=placements,
+        in_process=in_process,
     ) as served:
         yield served.url
 
@@ -679,6 +691,7 @@ async def serve_tools(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
+    in_process: bool = False,
 ):
     """Bring up a rollout's tool servers and yield `{name: url}` the harness reaches: the
     task-scoped `toolsets` own their connections through `Toolset.serve`, and
@@ -694,10 +707,16 @@ async def serve_tools(
                 # Not ours: a pre-existing endpoint with no vf state channel. Pass the URL
                 # through bare — a state tag would be useless, and the per-rollout secret
                 # must not ride the query string to a third-party host.
-                urls[name] = harness_runtime.host_url(server.url)
+                urls[name] = (
+                    server.url if in_process else harness_runtime.host_url(server.url)
+                )
                 logger.debug("Using external tool server %s url=%s", name, server.url)
                 continue
-            url = harness_runtime.host_url(server.url) if server.local else server.url
+            url = (
+                server.url
+                if (in_process or not server.local)
+                else harness_runtime.host_url(server.url)
+            )
             urls[name] = _shared_url_for_rollout(server, url, state_base, state_route)
             logger.debug("Using shared tool server %s url=%s", name, server.url)
         for toolset in toolsets:
@@ -716,6 +735,7 @@ async def serve_tools(
                     services=services,
                     hosts=hosts,
                     placements=placements,
+                    in_process=in_process,
                 )
             )
             logger.debug("Connected tool server %s", name)
