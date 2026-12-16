@@ -453,3 +453,95 @@ def test_run_sampling_stays_with_run_client(pinned):
     if not pinned:
         expected |= {"temperature": 0.8, "top_k": 20}
     assert resolved.model_dump(exclude_none=True) == expected
+
+
+def test_num_input_tokens_chains_across_history_rewrite_forks():
+    """History-rewrite forks (non-sampled assistant nodes replacing earlier sampled
+    siblings, e.g. stripped thinking) must chain their token baseline from the
+    replaced call instead of recounting the whole prefix O(T^2) times, while
+    compaction/subagent roots and parallel fanout keep their exact semantics."""
+    from verifiers.v1.types import ToolMessage
+
+    # 1. 5-turn history-rewrite fork chain: prompt grows by +300/turn while output is 1000/turn.
+    #    Turn 3 adds a huge 2500-token tool output to also verify positive increments.
+    nodes = [MessageNode(parent=None, message=UserMessage(content="task"))]
+    calls = []
+    prompt_tokens = [2000, 2300, 2600, 5100, 5400]
+    parent = 0
+    for turn_idx, p_tok in enumerate(prompt_tokens):
+        sampled_id = len(nodes)
+        nodes.append(
+            MessageNode(
+                parent=parent,
+                message=AssistantMessage(content=f"<think>t{turn_idx}</think>\nact{turn_idx}"),
+                sampled=True,
+            )
+        )
+        calls.append(
+            vf.ModelCall(
+                node=sampled_id,
+                usage=vf.Usage(prompt_tokens=p_tok, completion_tokens=1000),
+            )
+        )
+        if turn_idx < len(prompt_tokens) - 1:
+            rewritten_id = len(nodes)
+            nodes.append(
+                MessageNode(
+                    parent=parent,
+                    message=AssistantMessage(content=f"act{turn_idx}"),
+                    sampled=False,
+                )
+            )
+            tool_id = len(nodes)
+            nodes.append(
+                MessageNode(
+                    parent=rewritten_id,
+                    message=ToolMessage(tool_call_id=f"c{turn_idx}", content=f"out{turn_idx}"),
+                )
+            )
+            parent = tool_id
+
+    tr = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="task")),
+        nodes=nodes,
+        calls=calls,
+    )
+    assert tr.num_branches == 5
+    # Turn 0: +2000; Turn 1: max(0, 2300-3000)=0; Turn 2: max(0, 2600-3300)=0;
+    # Turn 3: max(0, 5100-3600)=1500; Turn 4: max(0, 5400-6100)=0 -> total input = 3500.
+    assert tr.num_input_tokens == 3500
+    assert tr.num_output_tokens == 5000
+    assert tr.num_total_tokens == 8500
+    assert RolloutLimits(max_total_tokens=10000).reached(tr) is None
+    assert RolloutLimits(max_total_tokens=8500).reached(tr) == "max_total_tokens"
+
+    # 2. Independent root (compaction / subagent) counts its full prompt input.
+    new_root = len(tr.nodes)
+    tr.nodes.append(MessageNode(parent=None, message=UserMessage(content="subagent")))
+    sub_asst = len(tr.nodes)
+    tr.nodes.append(
+        MessageNode(parent=new_root, message=AssistantMessage(content="sub"), sampled=True)
+    )
+    tr.calls.append(
+        vf.ModelCall(node=sub_asst, usage=vf.Usage(prompt_tokens=600, completion_tokens=50))
+    )
+    assert tr.num_input_tokens == 3500 + 600
+    assert tr.num_total_tokens == 8500 + 650
+
+    # 3. Parallel fanout off a shared user prompt (no rewritten assistant ancestor) stays unchanged.
+    par = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="p")),
+        nodes=[
+            MessageNode(parent=None, message=UserMessage(content="p")),
+            MessageNode(parent=0, message=AssistantMessage(content="a1"), sampled=True),
+            MessageNode(parent=0, message=AssistantMessage(content="a2"), sampled=True),
+        ],
+        calls=[
+            vf.ModelCall(node=1, usage=vf.Usage(prompt_tokens=100, completion_tokens=20)),
+            vf.ModelCall(node=2, usage=vf.Usage(prompt_tokens=100, completion_tokens=30)),
+        ],
+    )
+    assert par.num_input_tokens == 200
+    assert par.num_total_tokens == 250

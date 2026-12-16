@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraint
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.dialects.chat import message_to_wire, strip_thinking_from_wire
 from verifiers.v1.errors import InterceptionError, SandboxError
 from verifiers.v1.harness import Harness, HarnessSession
 from verifiers.v1.harnesses.utils.compaction import is_context_overflow
@@ -539,6 +539,8 @@ class ShellHarnessConfig(HarnessConfig):
     """Maximum characters returned per tool output before head+tail truncation."""
     max_parallel_tool_calls: int = Field(0, ge=0)
     """Maximum tool calls executed per assistant turn (`0` = unlimited)."""
+    strip_prior_thinking: bool = False
+    """Strip reasoning fields and inline `<think>` blocks from prior assistant turns in history."""
 
 
 class _ShellHarnessSession(HarnessSession):
@@ -637,7 +639,11 @@ class ShellHarness(Harness[ShellHarnessConfig]):
             if prompt:
                 messages.append({"role": "user", "content": prompt})
         elif prompt:
-            messages.extend(message_to_wire(m) for m in prompt)
+            history = (message_to_wire(m) for m in prompt)
+            messages.extend(
+                strip_thinking_from_wire(m) if self.config.strip_prior_thinking else m
+                for m in history
+            )
 
         disabled = frozenset(self.config.disabled_tools or ())
         tools = [
@@ -672,7 +678,10 @@ class ShellHarness(Harness[ShellHarnessConfig]):
                     ) from error
 
                 message = completion.choices[0].message
-                messages.append(message.model_dump(exclude_none=True))
+                wire_msg = message.model_dump(exclude_none=True)
+                if self.config.strip_prior_thinking:
+                    wire_msg = strip_thinking_from_wire(wire_msg)
+                messages.append(wire_msg)
                 if not message.tool_calls:
                     break
                 for idx, call in enumerate(message.tool_calls):

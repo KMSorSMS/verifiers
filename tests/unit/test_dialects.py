@@ -195,3 +195,77 @@ def test_context_length_400_maps_to_context_length_exceeded_code():
 
     other_400 = dialect.error_body("malformed json", status_code=400)
     assert other_400["error"]["code"] == 400
+
+
+def test_strip_thinking_from_wire_edge_cases():
+    from verifiers.v1.dialects.chat import strip_thinking_from_wire
+
+    # Non-assistant messages pass through unchanged.
+    user_msg = {"role": "user", "content": "<think>keep</think> hi"}
+    assert strip_thinking_from_wire(user_msg) is user_msg
+
+    # Leading whitespace + consecutive <think> blocks stripped; non-leading <think>/<\/think> preserved.
+    msg = {
+        "role": "assistant",
+        "content": "\n  <think>plan 1</think>\n<think>plan 2</think>\nCheck <think> and </think> in parser.py",
+        "reasoning": "r1",
+        "reasoning_content": "r2",
+        "reasoning_details": [{"type": "reasoning.text", "text": "r3"}],
+    }
+    cleaned = strip_thinking_from_wire(msg)
+    assert cleaned == {"role": "assistant", "content": "Check <think> and </think> in parser.py"}
+
+    # Non-leading <think>...</think> regex/prose untouched.
+    prose = {"role": "assistant", "content": "Regex is r'<think>.*?</think>' in parser.py"}
+    assert strip_thinking_from_wire(prose) == prose
+
+    # Leading unclosed <think> (truncated mid-thought) clears content.
+    unclosed = {"role": "assistant", "content": "  <think>truncated mid-thought"}
+    assert strip_thinking_from_wire(unclosed) == {"role": "assistant", "content": ""}
+
+    # Prefilled <think> (no opening tag, only closing </think>) strips before first </think>.
+    prefilled = {
+        "role": "assistant",
+        "content": "step 1 reasoning\n</think>\n\nkept answer mentioning </think>",
+    }
+    assert strip_thinking_from_wire(prefilled) == {
+        "role": "assistant",
+        "content": "kept answer mentioning </think>",
+    }
+
+    # Reasoning-only without tool_calls normalizes content to "" (strict OpenAI compat).
+    rc_only = {"role": "assistant", "reasoning_content": "secret"}
+    assert strip_thinking_from_wire(rc_only) == {"role": "assistant", "content": ""}
+    rc_none = {"role": "assistant", "content": None, "reasoning": "secret"}
+    assert strip_thinking_from_wire(rc_none) == {"role": "assistant", "content": ""}
+
+    # content=None with tool_calls keeps content=None and tool_calls intact.
+    tc = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
+    rc_tc = {"role": "assistant", "content": None, "reasoning_content": "secret", "tool_calls": tc}
+    assert strip_thinking_from_wire(rc_tc) == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": tc,
+    }
+
+    # List content parts: drops thinking/redacted_thinking parts and strips leading <think> on text.
+    parts_msg = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "hidden"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "<think>only thought</think>"},
+            {"type": "text", "text": "<think>plan</think>\nvisible"},
+        ],
+    }
+    assert strip_thinking_from_wire(parts_msg) == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "visible"}],
+    }
+
+    # List content where all parts are thinking becomes "" without tool_calls.
+    all_think_parts = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "hidden"}],
+    }
+    assert strip_thinking_from_wire(all_think_parts) == {"role": "assistant", "content": ""}

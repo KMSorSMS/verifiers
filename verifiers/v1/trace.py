@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 import copy
 import functools
 import math
@@ -695,15 +696,44 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     def num_input_tokens(self) -> int:
         """Fed-in tokens (system + user + tool), counted once across all branches —
         calls on shared branch prefixes contribute once, not once per branch."""
-        seen: set[int] = set()
+        by_node = {
+            c.node: c
+            for c in self.calls
+            if c.node is not None and c.usage is not None
+        }
+        # Index sampled children per parent so history-rewrite forks (a non-sampled
+        # assistant node replacing an earlier sampled sibling under the same parent,
+        # e.g. stripped thinking) chain their baseline from the replaced call instead
+        # of recounting the full prefix from zero.
+        sampled_children: dict[int | None, list[int]] = {}
+        for nid in sorted(by_node):
+            sampled_children.setdefault(self.nodes[nid].parent, []).append(nid)
+
+        def _prev_call(call_node: int) -> ModelCall | None:
+            nid = self.nodes[call_node].parent
+            while nid is not None:
+                if nid in by_node:
+                    return by_node[nid]
+                node = self.nodes[nid]
+                if not node.sampled and node.message.role == "assistant":
+                    siblings = sampled_children.get(node.parent)
+                    if siblings:
+                        idx = bisect_left(siblings, nid)
+                        if idx > 0:
+                            return by_node[siblings[idx - 1]]
+                nid = node.parent
+            return None
+
         total = 0
-        for branch in self.branches:
-            # A call's predecessors are fixed by the graph, so its increment is the
-            # same in every branch containing it; keep the first occurrence.
-            for call, increment in min_new_input_tokens(branch.calls):
-                if id(call) not in seen:
-                    seen.add(id(call))
-                    total += increment
+        for nid, call in by_node.items():
+            prev = _prev_call(nid)
+            prev_total = (
+                prev.usage.total_tokens
+                if prev is not None and prev.usage is not None
+                else 0
+            )
+            assert call.usage is not None
+            total += max(0, call.usage.input_tokens - prev_total)
         return total
 
     @computed_field

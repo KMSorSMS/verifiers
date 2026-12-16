@@ -7,6 +7,7 @@ read them in the same precedence (`reasoning` / `reasoning_content` / `reasoning
 """
 
 import json
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -249,6 +250,56 @@ def message_to_wire(message: Message) -> dict:
             wire["name"] = message.name
         return wire
     return {"role": message.role, "content": _content_to_wire(message.content)}
+
+
+_LEADING_THINK_RE = re.compile(r"^[ \t\r\n]*<think>.*?</think>[ \t\r\n]*", re.DOTALL)
+_LEADING_UNCLOSED_THINK_RE = re.compile(r"^[ \t\r\n]*<think>.*$", re.DOTALL)
+
+
+def _strip_thinking_text(text: str) -> str:
+    """Strip leading `<think>` blocks, unclosed leading `<think>...`, or prefilled
+    reasoning (`...</think>answer` without opening `<think>`), leaving `<think>` tags
+    inside non-leading prose/code intact."""
+    stripped_leading = False
+    while match := _LEADING_THINK_RE.match(text):
+        text = text[match.end() :]
+        stripped_leading = True
+    if _LEADING_UNCLOSED_THINK_RE.match(text):
+        return ""
+    if not stripped_leading and "</think>" in text:
+        before, after = text.split("</think>", 1)
+        if "<think>" not in before:
+            return after.lstrip(" \t\r\n")
+    return text
+
+
+def strip_thinking_from_wire(message: dict[str, Any]) -> dict[str, Any]:
+    """Strip provider reasoning fields and leading `<think>` blocks from an assistant
+    chat-completions wire message; non-assistant messages pass through unchanged."""
+    if message.get("role") != "assistant":
+        return message
+    cleaned = {k: v for k, v in message.items() if k not in REASONING_FIELDS}
+    content = cleaned.get("content")
+    if isinstance(content, str):
+        cleaned["content"] = _strip_thinking_text(content)
+    elif isinstance(content, list):
+        kept: list[Any] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                part_type = part.get("type")
+                if part_type in ("thinking", "redacted_thinking"):
+                    continue
+                if part_type == "text" and isinstance(part.get("text"), str):
+                    text = _strip_thinking_text(part["text"])
+                    if not text:
+                        continue
+                    kept.append({**part, "text": text})
+                    continue
+            kept.append(part)
+        cleaned["content"] = kept or None
+    if not cleaned.get("tool_calls") and cleaned.get("content") is None:
+        cleaned["content"] = ""
+    return cleaned
 
 
 def response_from_wire(completion: ChatCompletion) -> Response:

@@ -1200,3 +1200,191 @@ async def test_in_process_mcp_rejects_docker_harbor_adapter_and_private_lan_host
             in_process=True,
         ):
             pass
+
+
+@pytest.mark.asyncio
+async def test_strip_prior_thinking_default_preserves_and_opt_in_strips_history_and_resume(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("TEST_SHELL_STRIP_KEY", "test-key")
+    tc = [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "shell_exec",
+                "arguments": json.dumps({"id": "s1", "command": "echo ok"}),
+            },
+        }
+    ]
+
+    async def _run_launch(strip: bool):
+        seen: list[list[dict]] = []
+
+        async def handler(request: web.Request) -> web.Response:
+            body = await request.json()
+            seen.append(body["messages"])
+            if len(seen) == 1:
+                payload = _completion_payload(
+                    content="<think>plan 1</think>\nCheck <think> in parser.py",
+                    tool_calls=tc,
+                )
+                payload["choices"][0]["message"]["reasoning_content"] = "extra rc"
+                return web.json_response(payload)
+            if len(seen) == 2:
+                payload = _completion_payload(
+                    content="prefilled thought\n</think>\nkept after prefill",
+                    tool_calls=tc,
+                )
+                return web.json_response(payload)
+            if len(seen) == 3:
+                payload = _completion_payload(content=None, tool_calls=tc)
+                payload["choices"][0]["message"]["reasoning_content"] = "rc only with tc"
+                return web.json_response(payload)
+            return web.json_response(_completion_payload(content="done"))
+
+        harness = ShellHarness(ShellHarnessConfig(id="shell", strip_prior_thinking=strip))
+        data = TaskData(idx=0, prompt="go")
+        ctx = ModelContext(model="test-model", client=EvalClientConfig())
+        async with _subprocess_runtime() as runtime, _fake_openai_server(handler) as endpoint:
+            await harness.launch(ctx, _make_trace(data), runtime, endpoint, "secret", {}, data)
+        return seen
+
+    # Default (False): preserves inline <think> and reasoning_content across turns.
+    seen_keep = await _run_launch(False)
+    asst_keep = [m for m in seen_keep[1] if m["role"] == "assistant"][0]
+    assert asst_keep["content"] == "<think>plan 1</think>\nCheck <think> in parser.py"
+    assert asst_keep["reasoning_content"] == "extra rc"
+
+    # Opt-in (True): strips leading <think>, prefilled </think>, and reasoning_content while
+    # preserving non-leading <think> prose and tool_calls with content=None.
+    seen_strip = await _run_launch(True)
+    assts_final = [m for m in seen_strip[3] if m["role"] == "assistant"]
+    assert assts_final[0]["content"] == "Check <think> in parser.py"
+    assert "reasoning_content" not in assts_final[0]
+    assert assts_final[1]["content"] == "kept after prefill"
+    assert assts_final[2].get("content") is None
+    assert "reasoning_content" not in assts_final[2]
+    assert assts_final[2]["tool_calls"][0]["id"] == "call_1"
+
+    # Real _ShellHarnessSession._run multi-segment resume strips prior sampled thinking from Trace.
+    seen_resume: list[list[dict]] = []
+
+    async def resume_upstream(request: web.Request) -> web.Response:
+        body = await request.json()
+        seen_resume.append(body["messages"])
+        if len(seen_resume) == 1:
+            payload = _completion_payload(content="<think>seg1 thought</think>\nseg1 reply")
+            payload["choices"][0]["message"]["reasoning_content"] = "seg1 rc"
+            return web.json_response(payload)
+        return web.json_response(_completion_payload(content="seg2 reply"))
+
+    async with _fake_openai_server(resume_upstream) as upstream_url:
+        client_cfg = EvalClientConfig(base_url=upstream_url, api_key_var="TEST_SHELL_STRIP_KEY")
+        hcfg = ShellHarnessConfig(id="shell", strip_prior_thinking=True)
+        rollout = Rollout(
+            agent_config=AgentConfig(
+                model="test-model",
+                client=client_cfg,
+                harness=hcfg,
+                runtime=SubprocessConfig(),
+            ),
+            harness=ShellHarness(hcfg),
+            route=ModelRoute(ctx=ModelContext(model="test-model", client=client_cfg)),
+            runtime_config=SubprocessConfig(),
+            task=Task(data=TaskData(idx=0, prompt="first")),
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open() is True
+        assert await rollout.step() is True
+        assert await rollout.step([UserMessage(content="follow up")]) is True
+        resume_trace = await rollout.close()
+
+    assert len(seen_resume) == 2
+    resumed_asst = [m for m in seen_resume[1] if m["role"] == "assistant"][0]
+    assert resumed_asst["content"] == "seg1 reply"
+    assert "reasoning_content" not in resumed_asst
+    # The Trace itself retains the full sampled thinking on the first sampled assistant node.
+    sampled_nodes = [n for n in resume_trace.nodes if n.sampled]
+    assert "<think>seg1 thought</think>" in (sampled_nodes[0].message.content or "")
+    assert sampled_nodes[0].message.reasoning_content == "seg1 rc"
+
+
+@pytest.mark.asyncio
+async def test_strip_prior_thinking_interception_and_rollout_limits(monkeypatch) -> None:
+    """End-to-end InterceptionServer + RolloutLimits(max_total_tokens) verification:
+    multi-turn strip_prior_thinking forks branches cleanly without O(T^2) num_input_tokens
+    inflation or premature max_total_tokens termination."""
+    monkeypatch.setenv("TEST_SHELL_LIMIT_KEY", "test-key")
+    seen_requests: list[list[dict]] = []
+
+    async def upstream(request: web.Request) -> web.Response:
+        body = await request.json()
+        turn = len(seen_requests)
+        seen_requests.append(body["messages"])
+        prompt_tokens = 2000 + turn * 300
+        if turn < 5:
+            payload = _completion_payload(
+                content=f"<think>hidden step {turn}</think>\nstep {turn}",
+                tool_calls=[
+                    {
+                        "id": f"tc_{turn}",
+                        "type": "function",
+                        "function": {
+                            "name": "shell_exec",
+                            "arguments": json.dumps(
+                                {"id": "s1", "command": f"echo step-{turn}", "block": True}
+                            ),
+                        },
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        else:
+            payload = _completion_payload(
+                content="<think>final thought</think>\nall done",
+                finish_reason="stop",
+            )
+        payload["usage"] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 1000,
+            "total_tokens": prompt_tokens + 1000,
+        }
+        return web.json_response(payload)
+
+    async with _fake_openai_server(upstream) as upstream_url:
+        client_cfg = EvalClientConfig(base_url=upstream_url, api_key_var="TEST_SHELL_LIMIT_KEY")
+        hcfg = ShellHarnessConfig(id="shell", strip_prior_thinking=True)
+        rollout = Rollout(
+            agent_config=AgentConfig(
+                model="test-model",
+                client=client_cfg,
+                harness=hcfg,
+                runtime=SubprocessConfig(),
+                max_total_tokens=10000,
+            ),
+            harness=ShellHarness(hcfg),
+            route=ModelRoute(ctx=ModelContext(model="test-model", client=client_cfg)),
+            runtime_config=SubprocessConfig(),
+            task=Task(data=TaskData(idx=0, prompt="multi-turn")),
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(max_total_tokens=10000),
+        )
+        assert await rollout.open() is True
+        assert await rollout.step() is True
+        trace = await rollout.close()
+    assert len(seen_requests) == 6
+    assert trace.stop_condition is None
+    assert trace.num_turns == 6
+    assert trace.num_branches == 6
+    # Without the P0 fix, num_input_tokens inflated to sum(2000..3500) = 16500 and killed on turn 4.
+    assert trace.num_input_tokens == 2000
+    assert trace.num_output_tokens == 6000
+    assert trace.num_total_tokens == 8000
+    # Wire history sent on final turn had every prior <think> stripped, while Trace kept them.
+    final_wire_assts = [m for m in seen_requests[-1] if m["role"] == "assistant"]
+    assert all("<think>" not in (m.get("content") or "") for m in final_wire_assts)
+    sampled_nodes = [n for n in trace.nodes if n.sampled]
+    assert len(sampled_nodes) == 6
+    assert all("<think>" in (n.message.content or "") for n in sampled_nodes)
